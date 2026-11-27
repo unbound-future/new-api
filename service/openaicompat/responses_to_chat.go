@@ -30,9 +30,11 @@ func ResponsesResponseToChatCompletionsResponse(resp *dto.OpenAIResponsesRespons
 			usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
 		}
 		if resp.Usage.InputTokensDetails != nil {
-			usage.PromptTokensDetails.CachedTokens = resp.Usage.InputTokensDetails.CachedTokens
-			usage.PromptTokensDetails.ImageTokens = resp.Usage.InputTokensDetails.ImageTokens
-			usage.PromptTokensDetails.AudioTokens = resp.Usage.InputTokensDetails.AudioTokens
+			details := resp.Usage.InputTokensDetails
+			usage.PromptTokensDetails.CachedTokens = details.CachedTokens
+			usage.PromptTokensDetails.ImageTokens = details.ImageTokens
+			usage.PromptTokensDetails.AudioTokens = details.AudioTokens
+			usage.PromptTokensDetails.MergeCacheCreationFrom(*details)
 		}
 		if resp.Usage.CompletionTokenDetails.ReasoningTokens != 0 {
 			usage.CompletionTokenDetails.ReasoningTokens = resp.Usage.CompletionTokenDetails.ReasoningTokens

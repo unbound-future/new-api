@@ -10,6 +10,7 @@ import (
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/shopspring/decimal"
+	"github.com/stretchr/testify/require"
 )
 
 // Claude Sonnet-style tiered expression: standard vs long-context
@@ -486,6 +487,30 @@ func TestBuildTieredTokenParams_GPT_NoCacheVar(t *testing.T) {
 	if math.Abs(got-want) > 0.01 {
 		t.Fatalf("quota = %f, want %f", got, want)
 	}
+}
+
+func TestBuildTieredTokenParams_GPT_CacheCreationInputTokens(t *testing.T) {
+	usage := &dto.Usage{
+		PromptTokens:     1510,
+		CompletionTokens: 20,
+		PromptTokensDetails: dto.InputTokenDetails{
+			CachedTokens:             1200,
+			CacheCreationInputTokens: 300,
+		},
+	}
+
+	withCC := billingexpr.UsedVars(`tier("base", p * 1 + c * 1 + cr * 0.1 + cc * 1.25)`)
+	params := BuildTieredTokenParams(usage, false, withCC)
+	require.Equal(t, float64(10), params.P)
+	require.Equal(t, float64(1200), params.CR)
+	require.Equal(t, float64(300), params.CC)
+
+	withoutCC := billingexpr.UsedVars(`tier("base", p * 1 + c * 1 + cr * 0.1)`)
+	params = BuildTieredTokenParams(usage, false, withoutCC)
+	// Cache creation remains in p when the expression does not price cc.
+	require.Equal(t, float64(310), params.P)
+	require.Equal(t, float64(1200), params.CR)
+	require.Equal(t, float64(300), params.CC)
 }
 
 func TestBuildTieredTokenParams_GPT_WithImage(t *testing.T) {

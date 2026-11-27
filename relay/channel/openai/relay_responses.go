@@ -50,7 +50,9 @@ func OaiResponsesHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 		usage.CompletionTokens = responsesResponse.Usage.OutputTokens
 		usage.TotalTokens = responsesResponse.Usage.TotalTokens
 		if responsesResponse.Usage.InputTokensDetails != nil {
-			usage.PromptTokensDetails.CachedTokens = responsesResponse.Usage.InputTokensDetails.CachedTokens
+			details := responsesResponse.Usage.InputTokensDetails
+			usage.PromptTokensDetails.CachedTokens = details.CachedTokens
+			usage.PromptTokensDetails.MergeCacheCreationFrom(*details)
 		}
 	}
 	if info == nil || info.ResponsesUsageInfo == nil || info.ResponsesUsageInfo.BuiltInTools == nil {
@@ -103,7 +105,9 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 						usage.TotalTokens = streamResponse.Response.Usage.TotalTokens
 					}
 					if streamResponse.Response.Usage.InputTokensDetails != nil {
-						usage.PromptTokensDetails.CachedTokens = streamResponse.Response.Usage.InputTokensDetails.CachedTokens
+						details := streamResponse.Response.Usage.InputTokensDetails
+						usage.PromptTokensDetails.CachedTokens = details.CachedTokens
+						usage.PromptTokensDetails.MergeCacheCreationFrom(*details)
 					}
 				}
 				if streamResponse.Response.HasImageGenerationCall() {

@@ -253,11 +253,37 @@ type OpenAIVideoResponse struct {
 }
 
 type InputTokenDetails struct {
-	CachedTokens         int `json:"cached_tokens"`
-	CachedCreationTokens int `json:"cached_creation_tokens,omitempty"`
-	TextTokens           int `json:"text_tokens"`
-	AudioTokens          int `json:"audio_tokens"`
-	ImageTokens          int `json:"image_tokens"`
+	CachedTokens             int `json:"cached_tokens"`
+	CachedCreationTokens     int `json:"cached_creation_tokens,omitempty"`
+	CacheWriteTokens         int `json:"cache_write_tokens,omitempty"`
+	CacheCreationInputTokens int `json:"cache_creation_input_tokens,omitempty"`
+	TextTokens               int `json:"text_tokens"`
+	AudioTokens              int `json:"audio_tokens"`
+	ImageTokens              int `json:"image_tokens"`
+}
+
+// CacheCreationTokensTotal returns the cache-write token count regardless of
+// which OpenAI-compatible alias the upstream used. Some providers return more
+// than one alias for the same tokens, so use the largest non-negative value
+// instead of adding them and risking duplicate billing.
+func (d InputTokenDetails) CacheCreationTokensTotal() int {
+	total := max(d.CachedCreationTokens, d.CacheWriteTokens, d.CacheCreationInputTokens)
+	if total < 0 {
+		return 0
+	}
+	return total
+}
+
+// MergeCacheCreationFrom preserves cache-write aliases while converting usage
+// between Responses and Chat Completions shapes. Values are never added because
+// different aliases normally describe the same cache-write tokens.
+func (d *InputTokenDetails) MergeCacheCreationFrom(src InputTokenDetails) {
+	if d == nil {
+		return
+	}
+	d.CachedCreationTokens = max(d.CachedCreationTokens, src.CachedCreationTokens)
+	d.CacheWriteTokens = max(d.CacheWriteTokens, src.CacheWriteTokens)
+	d.CacheCreationInputTokens = max(d.CacheCreationInputTokens, src.CacheCreationInputTokens)
 }
 
 type OutputTokenDetails struct {

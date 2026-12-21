@@ -199,8 +199,8 @@ func TestBillingReportFixedPriceFallsBackToDifference(t *testing.T) {
 		PromptTokens:     100,
 		CompletionTokens: 20,
 		Other: common.MapToJsonStr(map[string]interface{}{
-			"model_ratio": 99,
-			"group_ratio": 2,
+			"model_ratio":  99,
+			"group_ratio":  2,
 			"billing_mode": "fixed",
 			"model_price":  0.005,
 			"billing_report": map[string]interface{}{
@@ -218,4 +218,48 @@ func TestBillingReportFixedPriceFallsBackToDifference(t *testing.T) {
 	require.True(t, row.OriginalOutput.IsZero())
 	require.True(t, row.OriginalOther.Equal(row.OriginalTotal))
 	require.True(t, row.AdjustedOther.Equal(row.AdjustedTotal))
+}
+
+func TestBillingReportAudioTiers(t *testing.T) {
+	const expression = `len <= 272000 ? tier("standard", p * 8 + c * 40 + cr * 0.4 + cc * 20 + ai * 8) : tier("long_context", p * 16 + c * 60 + cr * 0.8 + cc * 40 + ai * 8)`
+	other := map[string]interface{}{
+		"billing_mode": "tiered_expr", "matched_tier": "long_context",
+		"expr_b64":    base64.StdEncoding.EncodeToString([]byte(expression)),
+		"group_ratio": 1.85, "cache_tokens": 171992812,
+	}
+	log := model.Log{PromptTokens: 173429158, CompletionTokens: 71214, Quota: 152484984, Other: common.MapToJsonStr(other)}
+	row := billingRowFromLog(&log, billingChannelSnapshot{}, "")
+	require.True(t, row.PricingBreakdownKnown)
+	require.True(t, row.CacheWriteUnitKnown)
+	require.Equal(t, "22.981536", row.OriginalInput.String())
+	require.Equal(t, "4.27284", row.OriginalOutput.String())
+	require.Equal(t, "137.5942496", row.OriginalCacheRead.String())
+	require.Equal(t, "40", row.OriginalCacheWriteUnit.String())
+	require.Equal(t, "42.5158416", row.AdjustedInput.String())
+	require.Equal(t, "7.904754", row.AdjustedOutput.String())
+	require.Equal(t, "254.54936176", row.AdjustedCacheRead.String())
+	require.Equal(t, "0.00001064", row.AdjustedOther.String())
+	require.Equal(t, "304.969968", row.AdjustedTotal.String())
+
+	other["matched_tier"] = "standard"
+	other["cache_tokens"] = 100
+	other["cache_write_tokens"] = 20
+	other["group_ratio"] = 1
+	log.PromptTokens, log.CompletionTokens, log.Quota = 1170, 10, 4620
+	for _, key := range []string{"tiered_audio_input_tokens", "audio_input_token_count", "audio_input"} {
+		other[key] = 50
+		log.Other = common.MapToJsonStr(other)
+		row = billingRowFromLog(&log, billingChannelSnapshot{}, "")
+		require.True(t, row.PricingBreakdownKnown)
+		require.Equal(t, int64(1000), row.InputTokens)
+		require.Equal(t, "0.008", row.OriginalInput.String())
+		require.Equal(t, "0.0004", row.OriginalCacheWrite.String())
+		require.Equal(t, "0.0004", row.OriginalOther.String())
+		delete(other, key)
+	}
+	other["usage_semantic"] = "anthropic"
+	other["audio_input"] = 50
+	log.PromptTokens = 1000
+	log.Other = common.MapToJsonStr(other)
+	require.Equal(t, int64(1000), billingRowFromLog(&log, billingChannelSnapshot{}, "").InputTokens)
 }

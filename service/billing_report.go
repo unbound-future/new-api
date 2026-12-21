@@ -62,6 +62,7 @@ type billingLogPricing struct {
 	CacheCreationRatio5m float64
 	CacheCreationRatio1h float64
 	CacheCreationKnown   bool
+	AudioInputTokens     int64
 	CacheReadTokens      int64
 	CacheWriteTokens     int64
 	CacheWriteTokens5m   int64
@@ -573,6 +574,11 @@ func billingRowFromLog(log *model.Log, channel billingChannelSnapshot, currentUs
 	inputTokens := int64(log.PromptTokens)
 	if pricing.UsageSemantic != "anthropic" {
 		if pricing.BillingMode == "tiered_expr" && pricing.TierPricesKnown {
+			// As in BuildTieredTokenParams, prompt totals include separately
+			// priced audio. Keep that fee in the residual, not in text input.
+			if pricing.TierPrices.UsedVars["ai"] {
+				inputTokens -= pricing.AudioInputTokens
+			}
 			if pricing.TierPrices.UsedVars["cr"] {
 				inputTokens -= pricing.CacheReadTokens
 			}
@@ -816,6 +822,12 @@ func parseBillingLogPricing(otherText string) billingLogPricing {
 	pricing.MatchedTier = stringValue(other["matched_tier"])
 	pricing.UsageSemantic = stringValue(other["usage_semantic"])
 	if pricing.BillingMode == "tiered_expr" && pricing.MatchedTier != "" {
+		for _, key := range []string{"tiered_audio_input_tokens", "audio_input_token_count", "audio_input"} {
+			if count, ok := numberValue(other[key]); ok && count >= 0 {
+				pricing.AudioInputTokens = int64(count)
+				break
+			}
+		}
 		encodedExpression := stringValue(other["expr_b64"])
 		if decodedExpression, decodeErr := base64.StdEncoding.DecodeString(encodedExpression); decodeErr == nil {
 			pricing.TierPrices, pricing.TierPricesKnown = billingexpr.ExtractTierUnitPrices(

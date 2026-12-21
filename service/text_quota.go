@@ -472,6 +472,11 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 	}
 	if tieredBillingApplied {
 		InjectTieredBillingInfo(other, relayInfo, tieredResult)
+		// The standalone audio price may be unset for expression billing.
+		// Record audio in the same units as the logged prompt, after settlement.
+		if summary.AudioTokens > 0 && !summary.IsClaudeUsageSemantic && usage.PromptTokens > 0 {
+			other["tiered_audio_input_tokens"] = int64(summary.AudioTokens) * int64(summary.PromptTokens) / int64(usage.PromptTokens)
+		}
 	}
 	beforeGroupQuota := summary.ModelPrice * common.QuotaPerUnit
 	if tieredResult != nil {

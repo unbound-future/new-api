@@ -24,6 +24,8 @@ var supportedTierPriceVars = map[string]bool{
 	"cr":   true,
 	"cc":   true,
 	"cc1h": true,
+	// Audio has no dedicated column. Its charge stays in Other/Difference.
+	"ai": true,
 }
 
 // ExtractTierUnitPrices returns prices only for the standard linear tier

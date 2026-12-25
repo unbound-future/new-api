@@ -35,6 +35,7 @@ import {
 } from '@/components/ui/accordion'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
+import { Empty, EmptyHeader, EmptyTitle } from '@/components/ui/empty'
 import {
   Sheet,
   SheetContent,
@@ -172,21 +173,19 @@ function LinkedEntries({ row }: { row: Row }) {
   if (!data) return <Skeleton className='h-24' />
   return (
     <div className='flex min-w-0 flex-col gap-3'>
-      <div className='text-muted-foreground flex flex-wrap justify-between gap-2 text-xs'>
-        <span>
-          {t('Available')} {formatNumber(data.Available)} /{' '}
-          {formatNumber(data.Entries)}
-        </span>
-        {data.Available < data.Entries && (
-          <span className='text-warning'>
-            {t('Missing logs')} {formatNumber(data.Entries - data.Available)}
-          </span>
-        )}
-      </div>
-      {!data.Items.length && (
-        <p className='text-muted-foreground py-6 text-center'>
-          {t('No results')}
+      {data.Missing && data.Items.length > 0 && (
+        <p className='text-muted-foreground text-xs' role='status'>
+          {t('Missing logs')}
         </p>
+      )}
+      {!data.Items.length && (
+        <Empty>
+          <EmptyHeader>
+            <EmptyTitle>
+              {data.Missing ? t('Missing logs') : t('No results')}
+            </EmptyTitle>
+          </EmptyHeader>
+        </Empty>
       )}
       <Accordion key={after}>
         {data.Items.map((item) => (

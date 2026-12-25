@@ -28,7 +28,7 @@ type StatementRow struct {
 	Kind            string         `gorm:"size:20"`
 	Terms           StatementTerms `gorm:"serializer:json;type:text"`
 	StatementTotals `gorm:"embedded"`
-	Retired         int64  `gorm:"not null;default:0"`
+	Retired         int64  `gorm:"not null;default:0"` // Links already detached by older versions.
 	NetUSD          string `gorm:"-"`
 	BaseUSD         string `gorm:"-"`
 }
@@ -55,7 +55,7 @@ type StatementProgress struct {
 	Cursor      int64
 	VerifiedDay string `gorm:"size:10"`
 	Revision    int64
-	Sweep       int64
+	Sweep       int64 // Legacy field retained for database compatibility; no longer advanced.
 	ReplayAfter int64
 	ReplayAt    int64
 	ReplayUntil int64
@@ -354,8 +354,9 @@ func (e *statementEngine) cycle(ctx context.Context, now int64) error {
 			break
 		}
 	}
-	// Reconcile by event time as well as ID: transactions can commit out of
-	// order. Keep an indexed, restartable daily sweep independent of the cursor.
+	// A transaction with a lower ID can commit late. Keep the same rolling
+	// overlap across midnight without scheduling a replay of yesterday.
+	const overlapSeconds = 600
 	for {
 		limit := e.batchLimit()
 		if limit == 0 {
@@ -370,8 +371,12 @@ func (e *statementEngine) cycle(ctx context.Context, now int64) error {
 		if until == 0 {
 			until = now
 		}
-		// The usual overlap contains only published rows. Read the two
-		// indexed fields first, then fetch payloads only for missing IDs.
+		// Older workers may have persisted a midnight rewind, even mid-batch.
+		// Clamp to the last completed window, not now: downtime must not skip logs.
+		if floor := max(s.Start, s.Last-overlapSeconds); s.ReplayAt < floor {
+			s.ReplayAt, s.ReplayAfter = floor, 0
+		}
+		// Check IDs first and fetch payloads only for missing entries.
 		var window []Log
 		err = e.logs.WithContext(ctx).Select("created_at", "id").Where("(created_at,id) > (?,?) AND created_at <= ? AND id > ? AND type IN ?", s.ReplayAt, s.ReplayAfter, until, s.StartID, []int{LogTypeConsume, LogTypeRefund}).Order("created_at,id").Limit(limit).Find(&window).Error
 		if err != nil {
@@ -417,15 +422,10 @@ func (e *statementEngine) cycle(ctx context.Context, now int64) error {
 			}
 			p.ReplayAfter = 0
 			p.ReplayUntil = 0
-			p.ReplayAt = max(p.Start, until-600)
-			dayStart := time.Unix(until, 0).In(StatementZone)
-			boundary := time.Date(dayStart.Year(), dayStart.Month(), dayStart.Day(), 0, 0, 0, 0, StatementZone).Unix()
-			if statementDay(until) != statementDay(p.Last) && p.Last != 0 && boundary > p.Start {
-				last := time.Unix(p.Last, 0).In(StatementZone)
-				p.ReplayAt = max(p.Start, time.Date(last.Year(), last.Month(), last.Day(), 0, 0, 0, 0, StatementZone).Unix())
-			} else {
-				p.VerifiedDay = statementDay(boundary - 1)
-			}
+			p.ReplayAt = max(p.Start, until-overlapSeconds)
+			// The purge cutoff must exclude every day still in the overlap.
+			start := time.Unix(p.ReplayAt, 0).In(StatementZone)
+			p.VerifiedDay = start.AddDate(0, 0, -1).Format(time.DateOnly)
 			p.Last = until
 			return nil
 		})
@@ -436,25 +436,22 @@ func (e *statementEngine) cycle(ctx context.Context, now int64) error {
 			break
 		}
 	}
-	// Bounded maintenance pass: process pending purges even when no new
-	// requests arrived. Recheck load and release locks between batches.
+	// Only administrator-requested purges visit historical links. Check for
+	// work before taking a progress lock or starting a write transaction.
 	deadline := time.Now().Add(5 * time.Second)
 	for i := 0; i < 100 && time.Now().Before(deadline); i++ {
-		if err := e.sweep(ctx); err != nil {
+		if e.pressure() {
+			return errBusy
+		}
+		var pending []statementPurge
+		if err := e.db.WithContext(ctx).Where("finished = ?", false).Order("day").Limit(1).Find(&pending).Error; err != nil {
 			return err
 		}
-		s, err := e.state(ctx)
-		if err != nil {
-			return err
+		if len(pending) == 0 {
+			break
 		}
-		if s.Sweep == 0 {
-			var open []statementPurge
-			if err = e.db.WithContext(ctx).Where("finished = ?", false).Limit(1).Find(&open).Error; err != nil {
-				return err
-			}
-			if len(open) == 0 {
-				break
-			}
+		if err := e.purgeBatch(ctx, pending[0]); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -574,9 +571,9 @@ func applyStatementBatch(tx *gorm.DB, logs []Log, p *StatementProgress) error {
 	return tx.CreateInBatches(&links, 200).Error
 }
 
-// Empty links are receipts only. Keep their IDs to prevent a restored raw
-// log from increasing a published total, but drop every reference to its row.
-func (e *statementEngine) sweep(ctx context.Context) error {
+// Keep the row ID even after the raw log expires: it is both a deduplication
+// receipt and the key for deleting the link with its statement.
+func (e *statementEngine) purgeBatch(ctx context.Context, purge statementPurge) error {
 	limit := min(500, e.batchLimit())
 	if limit == 0 {
 		return errBusy
@@ -585,59 +582,13 @@ func (e *statementEngine) sweep(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	var ids, found, missing []int64
-	if err = e.db.WithContext(ctx).Model(&statementLink{}).Where("log_id > ?", s.Sweep).Order("log_id").Limit(limit).Pluck("log_id", &ids).Error; err != nil {
-		return err
-	}
-	if len(ids) > 0 {
-		if err = e.logs.WithContext(ctx).Model(&Log{}).Where("id IN ?", ids).Pluck("id", &found).Error; err != nil {
-			return err
-		}
-		exists := map[int64]bool{}
-		for _, id := range found {
-			exists[id] = true
-		}
-		for _, id := range ids {
-			if !exists[id] {
-				missing = append(missing, id)
-			}
-		}
-	}
-	return e.commit(ctx, s, func(tx *gorm.DB, p *StatementProgress) error {
-		p.Sweep = 0
-		if len(ids) == limit {
-			p.Sweep = ids[len(ids)-1]
-		}
-		if len(missing) > 0 {
-			var retired []struct {
-				RowID int64
-				N     int64
-			}
-			if err := tx.Model(&statementLink{}).Select("row_id, COUNT(*) AS n").Where("log_id IN ? AND row_id <> 0", missing).Group("row_id").Scan(&retired).Error; err != nil {
-				return err
-			}
-			for _, r := range retired {
-				if err := tx.Model(&StatementRow{}).Where("id = ?", r.RowID).UpdateColumn("retired", gorm.Expr("retired + ?", r.N)).Error; err != nil {
-					return err
-				}
-			}
-			if err := tx.Model(&statementLink{}).Where("log_id IN ? AND row_id <> 0", missing).Updates(map[string]any{"row_id": 0, "task_key": ""}).Error; err != nil {
-				return err
-			}
-		}
-		var purges []statementPurge
-		if err := tx.Where("finished = ?", false).Order("day").Limit(1).Find(&purges).Error; err != nil {
-			return err
-		}
-		if len(purges) == 0 {
-			return nil
-		}
+	return e.commit(ctx, s, func(tx *gorm.DB, _ *StatementProgress) error {
 		var rows []int64
-		if err := tx.Model(&StatementRow{}).Where("day = ?", purges[0].Day).Limit(100).Pluck("id", &rows).Error; err != nil {
+		if err := tx.Model(&StatementRow{}).Where("day = ?", purge.Day).Limit(100).Pluck("id", &rows).Error; err != nil {
 			return err
 		}
 		if len(rows) == 0 {
-			return tx.Model(&purges[0]).Update("finished", true).Error
+			return tx.Model(&purge).Update("finished", true).Error
 		}
 		var refs []int64
 		if err := tx.Model(&statementLink{}).Where("row_id IN ?", rows).Limit(limit).Pluck("log_id", &refs).Error; err != nil {

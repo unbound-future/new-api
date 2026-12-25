@@ -257,12 +257,14 @@ it('opens linked entries without recomputing totals for deleted logs', async () 
   vi.mocked(api.get).mockResolvedValueOnce({
     data: {
       success: true,
-      data: { Available: 60, Entries: 80, Items: [], Next: 0 },
+      data: { Entries: 80, Items: [], Next: 0, Missing: true },
     },
   })
   fireEvent.click(await screen.findByRole('button', { name: day }))
-  expect(await screen.findByText(/60 \/ 80/)).toBeTruthy()
-  expect(screen.getByText(/Missing logs 20/)).toBeTruthy()
+  expect(await screen.findByText('Missing logs')).toBeTruthy()
+  expect(screen.getByRole('tab', { name: 'Line items (80)' })).toBeTruthy()
+  expect(screen.queryByText(/^Available/)).toBeNull()
+  expect(screen.queryByRole('button', { name: 'Next page' })).toBeNull()
   expect(screen.queryByText('Pending reconciliation')).toBeNull()
   expect(within(screen.getByRole('dialog')).getByText('$6.4')).toBeTruthy()
   fireEvent.click(screen.getByRole('tab', { name: 'Pricing details' }))
@@ -275,6 +277,36 @@ it('opens linked entries without recomputing totals for deleted logs', async () 
   expect(screen.getByText('Zero-cost calls')).toBeTruthy()
   expect(screen.queryByText('Pending entries')).toBeNull()
   expect(screen.queryByText('Pending amount (USD)')).toBeNull()
+})
+it('allows paging past a batch of missing logs to retained line items', async () => {
+  const day = setup()
+  vi.mocked(api.get)
+    .mockResolvedValueOnce({
+      data: {
+        success: true,
+        data: { Missing: true, Entries: 80, Items: [], Next: 501 },
+      },
+    })
+    .mockResolvedValueOnce({
+      data: {
+        success: true,
+        data: {
+          Missing: false,
+          Entries: 80,
+          Items: [{ ID: 502, At: 1, NetUSD: '0.25' }],
+          Next: 0,
+        },
+      },
+    })
+  fireEvent.click(await screen.findByRole('button', { name: day }))
+  expect(await screen.findByText('Missing logs')).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: 'Next page' }))
+  expect(await screen.findByText(/Log ID · 502/)).toBeTruthy()
+  expect(screen.queryByText('Missing logs')).toBeNull()
+  expect(screen.getByRole('button', { name: 'Next page' })).toHaveProperty(
+    'disabled',
+    true
+  )
 })
 it('shows the usage group under the customer instead of the user group', async () => {
   setup()

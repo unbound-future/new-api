@@ -13,6 +13,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/glebarez/sqlite"
 	"github.com/shopspring/decimal"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/mysql"
 	"gorm.io/driver/postgres"
@@ -187,7 +188,7 @@ func TestStatementMatrix(t *testing.T) {
 				require.NoError(t, e.cycle(ctx, start+120))
 				var n int64
 				require.NoError(t, main.Model(&statementLink{}).Where("row_id > 0").Count(&n).Error)
-				require.EqualValues(t, 61, n)
+				assert.EqualValues(t, 81, n, "log retention must not detach statement links")
 				require.EqualValues(t, 81, rows()[0].Calls)
 				require.NoError(t, db.Create(&late).Error)
 				require.NoError(t, e.cycle(ctx, start+130))
@@ -198,13 +199,19 @@ func TestStatementMatrix(t *testing.T) {
 				page, err := StatementDetails(ctx, r[0].ID, 0)
 				require.NoError(t, err)
 				require.Len(t, page.Items, 50)
+				assert.True(t, page.Missing)
 				detailJSON, err := common.Marshal(page)
 				require.NoError(t, err)
 				require.NotContains(t, string(detailJSON), "Unverified")
-				require.EqualValues(t, 61, page.Available)
+				assert.EqualValues(t, 81, page.Entries)
+				assert.Equal(t, 2, page.Items[0].ID)
+				assert.EqualValues(t, 70, page.Next)
+				assert.NotContains(t, string(detailJSON), "Available")
 				page, err = StatementDetails(ctx, r[0].ID, page.Next)
 				require.NoError(t, err)
-				require.Len(t, page.Items, 11)
+				require.Len(t, page.Items, 12)
+				assert.Equal(t, 71, page.Items[0].ID)
+				assert.Zero(t, page.Next)
 				adjust := makeLog(83)
 				adjust.CreatedAt = start + 300
 				adjust.Quota = 3
@@ -224,6 +231,9 @@ func TestStatementMatrix(t *testing.T) {
 				require.NoError(t, e.cycle(ctx, start+400))
 				require.NoError(t, e.cycle(ctx, start+500))
 				q := StatementQuery{From: statementDay(start), To: statementDay(start + 300)}
+				_, err = PurgeStatements(ctx, q.From, q.From, "", 3)
+				assert.ErrorIs(t, err, ErrStatementRange, "the overlap still includes yesterday")
+				require.NoError(t, e.cycle(ctx, start+900))
 				list, err := ListStatements(ctx, q)
 				require.NoError(t, err)
 				require.Len(t, list.Rows, 5)
@@ -261,7 +271,7 @@ func TestStatementMatrix(t *testing.T) {
 				v, err := PurgeStatements(ctx, q.From, q.From, "", 3)
 				require.NoError(t, err)
 				require.EqualValues(t, 2, v.Rows)
-				require.EqualValues(t, 62, v.Links)
+				require.EqualValues(t, 82, v.Links)
 				require.Equal(t, "0.001968", v.Net)
 				_, err = PurgeStatements(ctx, q.From, q.From, v.Confirm, 2)
 				require.ErrorIs(t, err, ErrStatementRange)
@@ -272,12 +282,12 @@ func TestStatementMatrix(t *testing.T) {
 				require.NoError(t, err)
 				require.Len(t, list.Rows, 3)
 				require.Equal(t, "0.000004", list.Totals.NetUSD)
-				require.NoError(t, e.init(start+600))
-				require.NoError(t, e.cycle(ctx, start+601))
+				require.NoError(t, e.init(start+910))
+				require.NoError(t, e.cycle(ctx, start+920))
 				require.Len(t, rows(), 3)
 				require.NoError(t, db.Model(&Log{}).Count(&n).Error)
 				require.EqualValues(t, 67, n)
-				require.NoError(t, main.Model(&statementLink{}).Where("row_id > 0").Count(&n).Error)
+				require.NoError(t, main.Model(&statementLink{}).Count(&n).Error)
 				require.EqualValues(t, 3, n)
 				// Restart after pressure while a full batch and a partial one wait.
 				records = nil
@@ -291,7 +301,7 @@ func TestStatementMatrix(t *testing.T) {
 				}
 				require.NoError(t, db.CreateInBatches(records, 25).Error)
 				busy = true
-				require.ErrorIs(t, e.cycle(ctx, start+700), errBusy)
+				require.ErrorIs(t, e.cycle(ctx, start+950), errBusy)
 				require.ErrorIs(t, ExportStatements(ctx, q, func(StatementProgress, []StatementRow) error { return fail }), errBusy)
 				busy = false
 				restarted := &statementEngine{db: main, logs: db, pressure: func() bool { return false }}
@@ -421,6 +431,80 @@ func TestStatementMatrix(t *testing.T) {
 					only, err = ListStatements(ctx, filter)
 					require.NoError(t, err)
 					require.EqualValues(t, 50, only.Totals.Rows)
+				})
+				t.Run("midnight keeps the rolling overlap without a daily rewind", func(t *testing.T) {
+					midnight := start + 300 + 86400
+					high := makeLog(2200)
+					high.ModelName, high.CreatedAt = "midnight", midnight-180
+					require.NoError(t, db.Create(&high).Error)
+					require.NoError(t, e.cycle(ctx, midnight-30))
+					require.NoError(t, e.cycle(ctx, midnight+60))
+					// Both logs commit out of order, but only one is in the overlap.
+					recent, older := high, high
+					recent.Id, recent.CreatedAt = 2199, midnight-61
+					older.Id, older.CreatedAt = 2198, midnight-3600
+					require.NoError(t, db.Create(&[]Log{recent, older}).Error)
+					require.NoError(t, e.cycle(ctx, midnight+180))
+					var linked []int64
+					require.NoError(t, main.Model(&statementLink{}).Where("log_id >= ?", 2198).Order("log_id").Pluck("log_id", &linked).Error)
+					assert.Equal(t, []int64{2199, 2200}, linked)
+					// An old version may already have scheduled a rewind before an upgrade.
+					require.NoError(t, main.Model(&StatementProgress{}).Where("id = ?", 1).Updates(map[string]any{
+						"replay_at": midnight - 86400, "replay_until": midnight + 240, "replay_after": 2200,
+					}).Error)
+					require.NoError(t, restarted.init(midnight+300))
+					require.NoError(t, restarted.cycle(ctx, midnight+300))
+					var bill StatementRow
+					require.NoError(t, main.Where("model = ?", high.ModelName).First(&bill).Error)
+					assert.EqualValues(t, 2, bill.Calls)
+					assert.EqualValues(t, 24, bill.Quota)
+				})
+				t.Run("expired log pages and batched purge leave no attached or orphaned receipts", func(t *testing.T) {
+					day := statementDay(start + 300)
+					require.NoError(t, db.Where("id BETWEEN ? AND ?", 120, 2119).Delete(&Log{}).Error)
+					page, err := StatementDetails(ctx, got.ID, 0)
+					require.NoError(t, err)
+					require.Len(t, page.Items, 2)
+					assert.Equal(t, 2120, page.Items[0].ID)
+					assert.Equal(t, 2121, page.Items[1].ID)
+					assert.True(t, page.Missing)
+					assert.Zero(t, page.Next)
+					require.NoError(t, db.Where("id >= ? AND id <= ?", 2120, 2121).Delete(&Log{}).Error)
+					page, err = StatementDetails(ctx, got.ID, 0)
+					require.NoError(t, err)
+					assert.Empty(t, page.Items)
+					assert.True(t, page.Missing)
+					assert.Zero(t, page.Next)
+					require.NoError(t, e.cycle(ctx, start+86400+1000))
+					linkTable := main.NamingStrategy.TableName("StatementLink")
+					var linkReads int
+					require.NoError(t, main.Callback().Query().After("gorm:query").Register("test:idle_links", func(tx *gorm.DB) {
+						if tx.Statement.Table == linkTable {
+							linkReads++
+						}
+					}))
+					defer func() { assert.NoError(t, main.Callback().Query().Remove("test:idle_links")) }()
+					require.NoError(t, e.cycle(ctx, start+86400+1050))
+					assert.Zero(t, linkReads, "idle worker must not poll old log links")
+					t.Logf("idle link reads: %d", linkReads)
+					v, err := PurgeStatements(ctx, day, day, "", 3)
+					require.NoError(t, err)
+					require.Greater(t, v.Links, int64(2000))
+					_, err = PurgeStatements(ctx, day, day, v.Confirm, 3)
+					require.NoError(t, err)
+					_, err = StatementDetails(ctx, got.ID, 0)
+					assert.ErrorIs(t, err, gorm.ErrRecordNotFound)
+					busy = true
+					require.ErrorIs(t, e.cycle(ctx, start+86400+1100), errBusy)
+					busy = false
+					require.NoError(t, restarted.cycle(ctx, start+86400+1200))
+					assert.Positive(t, linkReads, "the same monitor observes the requested purge")
+					require.NoError(t, main.Model(&statementLink{}).Count(&n).Error)
+					assert.Zero(t, n)
+					require.NoError(t, main.Model(&StatementRow{}).Where("day = ?", day).Count(&n).Error)
+					assert.Zero(t, n)
+					require.NoError(t, db.Model(&Log{}).Where("id = ?", 83).Count(&n).Error)
+					assert.EqualValues(t, 1, n)
 				})
 			})
 		}

@@ -66,7 +66,7 @@ export type Detail = Usage & {
 }
 export type Page = {
   Items: Detail[]
-  Available: number
+  Missing: boolean
   Entries: number
   Next: number
 }

@@ -233,8 +233,9 @@ type StatementDetail struct {
 	StatementTotals
 }
 type StatementPage struct {
-	Items                    []StatementDetail
-	Entries, Available, Next int64
+	Items         []StatementDetail
+	Entries, Next int64
+	Missing       bool // Missing evidence encountered, not a global count.
 }
 
 func StatementDetails(ctx context.Context, id, after int64) (page StatementPage, err error) {
@@ -248,34 +249,72 @@ func StatementDetails(ctx context.Context, id, after int64) (page StatementPage,
 		return
 	}
 	page.Entries = r.Entries
-	page.Available = r.Entries - r.Retired
-	var refs []statementLink
-	if err = db.Where("row_id = ? AND log_id > ?", id, after).Order("log_id").Limit(51).Find(&refs).Error; err != nil {
-		return
-	}
 	page.Items = []StatementDetail{}
-	if len(refs) == 0 {
-		return
-	}
-	if len(refs) > 50 {
-		refs = refs[:50]
-		page.Next = refs[49].LogID
-	}
-	ids := make([]int64, len(refs))
+	page.Missing = r.Retired > 0
+	const pageSize = 50
+	logs := e.logs.WithContext(ctx)
 	tasks := map[int64]string{}
+	var raw []Log
+	// The log store may be separate. Bound sparse lookups per request and
+	// advance the cursor even when a whole batch of logs has expired.
+	cursor := after
+	for batch := range 5 {
+		limit := 500
+		if batch == 0 {
+			limit = pageSize + 1
+		}
+		var refs []statementLink
+		if err = db.Where("row_id = ? AND log_id > ?", id, cursor).Order("log_id").Limit(limit + 1).Find(&refs).Error; err != nil {
+			return
+		}
+		page.Next = 0
+		if len(refs) == 0 {
+			break
+		}
+		more := len(refs) > limit
+		if more {
+			refs = refs[:limit]
+		}
+		ids := make([]int64, len(refs))
+		for i, link := range refs {
+			ids[i] = link.LogID
+			if link.TaskKey != "" && r.Kind != "consume" {
+				tasks[link.LogID] = link.TaskKey
+			}
+		}
+		var found []Log
+		if err = logs.Where("id IN ?", ids).Order("id").Limit(pageSize + 1 - len(raw)).Find(&found).Error; err != nil {
+			return
+		}
+		raw = append(raw, found...)
+		if len(raw) > pageSize {
+			raw = raw[:pageSize]
+			page.Next = int64(raw[pageSize-1].Id)
+			break
+		}
+		page.Missing = page.Missing || len(found) < len(ids)
+		if !more {
+			break
+		}
+		// Skip long contiguous gaps (e.g. retention up to a cutoff) with
+		// one indexed seek, rather than paging through every expired ID.
+		var next []int64
+		if err = logs.Model(&Log{}).Where("id > ?", ids[len(ids)-1]).Order("id").Limit(1).Pluck("id", &next).Error; err != nil {
+			return
+		}
+		if len(next) == 0 {
+			page.Missing = true
+			break
+		}
+		cursor = next[0] - 1
+		page.Next = cursor
+	}
 	var keys []string
-	for i, l := range refs {
-		ids[i] = l.LogID
-		if l.TaskKey != "" && r.Kind != "consume" {
-			tasks[l.LogID] = l.TaskKey
-			keys = append(keys, l.TaskKey)
+	for _, l := range raw {
+		if key := tasks[int64(l.Id)]; key != "" {
+			keys = append(keys, key)
 		}
 	}
-	var raw []Log
-	if err = e.logs.WithContext(ctx).Where("id IN ?", ids).Order("id").Find(&raw).Error; err != nil {
-		return
-	}
-	page.Available -= int64(len(ids) - len(raw))
 	origins := map[string]string{}
 	if len(keys) > 0 {
 		var links []statementLink

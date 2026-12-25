@@ -253,6 +253,7 @@ function LinkedEntries({ row }: { row: Row }) {
 export function Details({ row, close }: { row: Row; close: () => void }) {
   const { t } = useTranslation()
   const label = useLabels()
+  const [logsVisited, setLogsVisited] = useState(false)
   return (
     <Sheet
       open
@@ -284,18 +285,24 @@ export function Details({ row, close }: { row: Row; close: () => void }) {
               {label(row.Kind)} · {label(row.Terms.Source)}
             </span>
           </div>
-          <Tabs defaultValue='logs' className='shrink-0 gap-4'>
+          <Tabs
+            defaultValue='pricing'
+            onValueChange={(value) => {
+              if (value === 'logs') setLogsVisited(true)
+            }}
+            className='shrink-0 gap-4'
+          >
             <TabsList className='w-full' aria-label={t('Details')}>
+              <TabsTrigger value='pricing'>{t('Pricing details')}</TabsTrigger>
               <TabsTrigger value='logs'>
                 {t('Line items')} ({formatNumber(row.Entries)})
               </TabsTrigger>
-              <TabsTrigger value='pricing'>{t('Pricing details')}</TabsTrigger>
             </TabsList>
-            <TabsContent value='logs'>
-              <LinkedEntries row={row} />
-            </TabsContent>
             <TabsContent value='pricing'>
               <Pricing row={row} />
+            </TabsContent>
+            <TabsContent value='logs' keepMounted>
+              {logsVisited && <LinkedEntries row={row} />}
             </TabsContent>
           </Tabs>
         </div>

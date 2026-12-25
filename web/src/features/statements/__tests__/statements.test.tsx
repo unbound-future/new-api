@@ -25,6 +25,7 @@ import {
   within,
   waitFor,
 } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { afterEach, expect, it, vi } from 'vitest'
 
 import { api } from '@/lib/api'
@@ -252,6 +253,66 @@ it('uses the server cursor and does not carry the old subtotal to an empty page'
   )
   expect(screen.queryByText('Page subtotal')).toBeNull()
 })
+it('opens pricing first and requests line items only on activation', async () => {
+  const user = userEvent.setup()
+  setup()
+  await user.click(
+    await screen.findByRole('button', { name: /Details.*Example/ })
+  )
+  const dialog = within(await screen.findByRole('dialog'))
+  const pricing = dialog.getByRole('tab', { name: 'Pricing details' })
+  const logs = dialog.getByRole('tab', { name: 'Line items (80)' })
+  expect(api.get).toHaveBeenCalledTimes(1)
+  expect(dialog.getAllByRole('tab')).toEqual([pricing, logs])
+  expect(pricing.getAttribute('aria-selected')).toBe('true')
+  expect(logs.getAttribute('aria-selected')).toBe('false')
+  expect(dialog.getByText('Effective ratio')).toBeTruthy()
+
+  await user.click(pricing)
+  await user.keyboard('{ArrowRight}')
+  expect(document.activeElement).toBe(logs)
+  expect(api.get).toHaveBeenCalledTimes(1)
+  vi.mocked(api.get).mockResolvedValueOnce({
+    data: { success: true, data: { Items: [], Next: 0, Missing: false } },
+  })
+  await user.keyboard('{Enter}')
+  expect(await dialog.findByText('No results')).toBeTruthy()
+  expect(logs.getAttribute('aria-selected')).toBe('true')
+  expect(api.get).toHaveBeenCalledTimes(2)
+  expect(api.get).toHaveBeenLastCalledWith(
+    '/api/statements/details',
+    expect.objectContaining({ params: { id: 12, after: 0 } })
+  )
+})
+it('returns to pricing without fetching logs when reopening a statement', async () => {
+  const user = userEvent.setup()
+  const day = setup()
+  await user.click(await screen.findByRole('button', { name: day }))
+  vi.mocked(api.get).mockResolvedValueOnce({
+    data: { success: true, data: { Items: [], Next: 0, Missing: false } },
+  })
+  await user.click(await screen.findByRole('tab', { name: /Line items/ }))
+  await screen.findByText('No results')
+  await user.click(screen.getByRole('button', { name: 'Close' }))
+  await user.click(await screen.findByRole('button', { name: day }))
+  expect(await screen.findByText('Effective ratio')).toBeTruthy()
+  expect(api.get).toHaveBeenCalledTimes(2)
+})
+it('lets the user retry a failed line items request', async () => {
+  const day = setup()
+  fireEvent.click(await screen.findByRole('button', { name: day }))
+  vi.mocked(api.get).mockRejectedValueOnce(new Error('offline'))
+  fireEvent.click(await screen.findByRole('tab', { name: /Line items/ }))
+  expect(await screen.findByText('Unable to load statements')).toBeTruthy()
+  vi.mocked(api.get).mockResolvedValueOnce({
+    data: { success: true, data: { Items: [], Next: 0, Missing: false } },
+  })
+  fireEvent.click(
+    within(screen.getByRole('dialog')).getByRole('button', { name: 'Refresh' })
+  )
+  expect(await screen.findByText('No results')).toBeTruthy()
+  expect(api.get).toHaveBeenCalledTimes(3)
+})
 it('opens linked entries without recomputing totals for deleted logs', async () => {
   const day = setup()
   vi.mocked(api.get).mockResolvedValueOnce({
@@ -261,6 +322,7 @@ it('opens linked entries without recomputing totals for deleted logs', async () 
     },
   })
   fireEvent.click(await screen.findByRole('button', { name: day }))
+  fireEvent.click(await screen.findByRole('tab', { name: 'Line items (80)' }))
   expect(await screen.findByText('Missing logs')).toBeTruthy()
   expect(screen.getByRole('tab', { name: 'Line items (80)' })).toBeTruthy()
   expect(screen.queryByText(/^Available/)).toBeNull()
@@ -299,9 +361,17 @@ it('allows paging past a batch of missing logs to retained line items', async ()
       },
     })
   fireEvent.click(await screen.findByRole('button', { name: day }))
+  fireEvent.click(await screen.findByRole('tab', { name: 'Line items (80)' }))
   expect(await screen.findByText('Missing logs')).toBeTruthy()
   fireEvent.click(screen.getByRole('button', { name: 'Next page' }))
   expect(await screen.findByText(/Log ID · 502/)).toBeTruthy()
+  fireEvent.click(screen.getByRole('tab', { name: 'Pricing details' }))
+  expect(await screen.findByText('Effective ratio')).toBeTruthy()
+  fireEvent.click(screen.getByRole('tab', { name: 'Line items (80)' }))
+  expect(
+    await screen.findByRole('button', { name: /Log ID · 502/ })
+  ).toBeTruthy()
+  expect(api.get).toHaveBeenCalledTimes(3)
   expect(screen.queryByText('Missing logs')).toBeNull()
   expect(screen.getByRole('button', { name: 'Next page' })).toHaveProperty(
     'disabled',
